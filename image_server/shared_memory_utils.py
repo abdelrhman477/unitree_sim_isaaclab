@@ -18,6 +18,22 @@ import os
 # shared memory configuration
 SHM_NAME = "isaac_multi_image_shm"
 SHM_SIZE = 640* 480 * 3 * 3 + 1024  # the size of the concatenated images + the header information buffer
+SHM_NAME_DEPTH_FRONT = "isaac_front_depth_shm"
+# 640x480 * 2 bytes (uint16) + header slack
+SHM_SIZE_DEPTH_FRONT = 640 * 480 * 2 + 1024
+
+class FrontDepthHeader(ctypes.Structure):
+    _fields_ = [
+        ('timestamp', ctypes.c_uint64),
+        ('height', ctypes.c_uint32),
+        ('width', ctypes.c_uint32),
+        ('data_size', ctypes.c_uint32),
+        ('encoding', ctypes.c_uint32),     # 0=16UC1 (mm), 1=32FC1 (m)
+        ('reserved', ctypes.c_uint32),
+    ]
+
+
+
 
 # define the simplified header structure
 class SimpleImageHeader(ctypes.Structure):
@@ -34,6 +50,117 @@ class SimpleImageHeader(ctypes.Structure):
         ('quality', ctypes.c_uint32),      # JPEG quality (valid if encoding=1)
     ]
 
+
+class FrontDepthWriter:
+    """Write a single front depth image to SHM."""
+    def __init__(self, shm_name: str = SHM_NAME_DEPTH_FRONT, shm_size: int = SHM_SIZE_DEPTH_FRONT, *, encoding: str = "16UC1"):
+        self.shm_name = shm_name
+        self.shm_size = shm_size
+        self._encoding = encoding.upper()   # "16UC1" or "32FC1"
+        self._min_interval_sec = 1.0 / 50.0
+        self._last_write_ts_ms = 0
+        try:
+            self.shm = shared_memory.SharedMemory(name=shm_name)
+        except FileNotFoundError:
+            self.shm = shared_memory.SharedMemory(create=True, size=shm_size, name=shm_name)
+        print(f"[FrontDepthWriter] SHM ready: {shm_name} ({self._encoding})")
+
+    def write(self, depth_img: np.ndarray) -> bool:
+        if depth_img is None or self.shm is None:
+            return False
+        now_ms = int(time.time() * 1000)
+        if self._last_write_ts_ms and (now_ms - self._last_write_ts_ms) < int(self._min_interval_sec * 1000):
+            return True
+        try:
+            h, w = depth_img.shape[:2]
+            if self._encoding == "16UC1":
+                if depth_img.dtype != np.uint16:
+                    depth_img = np.clip(depth_img.astype(np.float32) * 1000.0, 0, 65535).astype(np.uint16)
+                payload = depth_img.tobytes()
+                enc_flag = 0
+            else:  # "32FC1"
+                if depth_img.dtype != np.float32:
+                    depth_img = depth_img.astype(np.float32)
+                payload = depth_img.tobytes()
+                enc_flag = 1
+
+            header = FrontDepthHeader()
+            header.timestamp = now_ms
+            header.height = int(h)
+            header.width  = int(w)
+            header.data_size = len(payload)
+            header.encoding  = enc_flag
+
+            header_size = ctypes.sizeof(FrontDepthHeader)
+            if header_size + header.data_size > self.shm_size:
+                print(f"[FrontDepthWriter] Depth too large for SHM: {header.data_size} > {self.shm_size - header_size}")
+                return False
+
+            mv = memoryview(self.shm.buf)
+            mv[:header_size] = ctypes.string_at(ctypes.byref(header), header_size)
+            mv[header_size:header_size + header.data_size] = payload
+
+            self._last_write_ts_ms = now_ms
+            return True
+        except Exception as e:
+            print(f"[FrontDepthWriter] Error: {e}")
+            return False
+
+    def close(self):
+        if getattr(self, "shm", None) is not None:
+            self.shm.close()
+            print(f"[FrontDepthWriter] SHM closed: {self.shm_name}")
+
+
+class FrontDepthReader:
+    """Read the single front depth image from SHM."""
+    def __init__(self, shm_name: str = SHM_NAME_DEPTH_FRONT):
+        self.shm_name = shm_name
+        self.last_timestamp = 0
+        try:
+            self.shm = shared_memory.SharedMemory(name=shm_name)
+            print(f"[FrontDepthReader] SHM opened: {shm_name}")
+        except FileNotFoundError:
+            print(f"[FrontDepthReader] SHM not found: {shm_name}")
+            self.shm = None
+
+    def _read_header(self) -> Optional[FrontDepthHeader]:
+        if self.shm is None:
+            return None
+        header_size = ctypes.sizeof(FrontDepthHeader)
+        hdr_bytes = bytes(self.shm.buf[:header_size])
+        return FrontDepthHeader.from_buffer_copy(hdr_bytes)
+
+    def read(self) -> Optional[np.ndarray]:
+        if self.shm is None:
+            return None
+        try:
+            hdr = self._read_header()
+            if hdr is None:
+                return None
+            if hdr.timestamp <= self.last_timestamp:
+                return None
+
+            header_size = ctypes.sizeof(FrontDepthHeader)
+            start = header_size
+            end   = start + hdr.data_size
+            payload = bytes(self.shm.buf[start:end])
+
+            if hdr.encoding == 0:
+                arr = np.frombuffer(payload, dtype=np.uint16).reshape(hdr.height, hdr.width)
+            else:
+                arr = np.frombuffer(payload, dtype=np.float32).reshape(hdr.height, hdr.width)
+
+            self.last_timestamp = hdr.timestamp
+            return np.ascontiguousarray(arr)
+        except Exception as e:
+            print(f"[FrontDepthReader] Error: {e}")
+            return None
+
+    def close(self):
+        if self.shm is not None:
+            self.shm.close()
+            print(f"[FrontDepthReader] SHM closed: {self.shm_name}")
 
 class MultiImageWriter:
     """A simplified multi-image shared memory writer"""

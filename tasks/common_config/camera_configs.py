@@ -85,8 +85,11 @@ class CameraPresets:
     
     @classmethod
     def g1_front_camera(cls) -> CameraCfg:
-        """front camera configuration"""
-        return CameraBaseCfg.get_camera_config()
+        """front camera configuration (RGB + Depth)"""
+        return CameraBaseCfg.get_camera_config(
+            data_types=["rgb", "depth"],   # ✅ enable depth rendering
+            clipping_range=(0.1, 20.0),    # (optional) sensible depth range in meters
+        )
     @classmethod
     def g1_world_camera(cls) -> CameraCfg:
         """front camera configuration"""
